@@ -1,9 +1,10 @@
-import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback, useRef, type ReactNode } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import type { Usuario } from '../types';
 import { authService } from '../services/auth.service';
 import { userService } from '../services/user.service';
 import { useNotification } from './NotificationContext';
+import axios from 'axios';
 
 interface AuthContextType {
   usuarioActual: Usuario | null;
@@ -32,10 +33,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loadingAuth, setLoadingAuth] = useState(true);
   
   const navigate = useNavigate();
-  const location = useLocation();
+  const location = useLocation(); 
   const { showNotification } = useNotification();
 
-  const authChannel = new BroadcastChannel('auth_sync_channel');
+  const authChannelRef = useRef<BroadcastChannel | null>(null);
 
   const limpiarSesionLocal = useCallback(() => {
     sessionStorage.removeItem('jwt_token');
@@ -46,81 +47,133 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const guardarSesionLocal = useCallback((usuario: Usuario, token: string) => {
     sessionStorage.setItem('jwt_token', token);
     sessionStorage.setItem('usuarioActual', JSON.stringify(usuario));
-    setUsuarioActual(usuario);
+    setUsuarioActual(prev => JSON.stringify(prev) !== JSON.stringify(usuario) ? usuario : prev);
   }, []);
 
+  const logout = useCallback(() => {
+    authService.logout(); 
+    limpiarSesionLocal();
+    
+    if (authChannelRef.current) {
+        authChannelRef.current.postMessage({ type: 'LOGOUT_SYNC' });
+    }
+
+    showNotification('Sesión cerrada.', 'info');
+    navigate('/');
+  }, [limpiarSesionLocal, navigate, showNotification]);
+
   useEffect(() => {
-    const iniciarValidacion = async () => {
-      const token = sessionStorage.getItem('jwt_token');
-      const usuarioGuardado = sessionStorage.getItem('usuarioActual');
-
-      if (token && usuarioGuardado) {
-        try {
-          const usuarioParseado = JSON.parse(usuarioGuardado);
-          setUsuarioActual(usuarioParseado);
-
-          if (usuarioParseado.id) {
-            const usuarioFresco = await userService.getUsuarioById(usuarioParseado.id);
-            guardarSesionLocal(usuarioFresco, token);
+    const interceptor = axios.interceptors.response.use(
+      (response) => response,
+      (error) => {
+        if (error.response && (error.response.status === 401 || error.response.status === 403)) {
+          const token = sessionStorage.getItem('jwt_token');
+          if (token) {
+             console.warn("Sesión inválida detectada por servidor. Cerrando sesión...");
+             logout();
           }
-          setLoadingAuth(false);
-        } catch (error) {
-          console.error("Sesión local inválida:", error);
-          limpiarSesionLocal();
-          setLoadingAuth(false);
         }
-      } else {
-        authChannel.postMessage({ type: 'REQUEST_SESSION' });
-        
-        setTimeout(() => {
-            setLoadingAuth((prev) => {
-                if (prev) return false; 
-                return prev;
-            });
-        }, 300);
+        return Promise.reject(error);
       }
+    );
+    return () => {
+      axios.interceptors.response.eject(interceptor);
+    };
+  }, [logout]);
+
+  useEffect(() => {
+    let isMounted = true;
+
+    const validarUsuarioEnNavegacion = async () => {
+        const token = sessionStorage.getItem('jwt_token');
+        const usuarioGuardado = sessionStorage.getItem('usuarioActual');
+
+        if (!token || !usuarioGuardado) {
+            if (isMounted) {
+                setUsuarioActual(null);
+                setLoadingAuth(false);
+            }
+            return;
+        }
+
+        try {
+            const usuarioParseado = JSON.parse(usuarioGuardado);
+            
+            if (isMounted && !usuarioActual) {
+                setUsuarioActual(usuarioParseado);
+            }
+
+            if (usuarioParseado.id) {
+                const usuarioFresco = await userService.getUsuarioById(usuarioParseado.id);
+                if (isMounted) {
+                    guardarSesionLocal(usuarioFresco, token);
+                }
+            }
+        } catch (error) {
+            console.error("Error validando sesión en navegación:", error);
+        } finally {
+            if (isMounted) setLoadingAuth(false);
+        }
     };
 
-    iniciarValidacion();
+    validarUsuarioEnNavegacion();
 
-    authChannel.onmessage = (event) => {
+    return () => { isMounted = false; };
+  }, [location.pathname, guardarSesionLocal]); 
+
+  useEffect(() => {
+    authChannelRef.current = new BroadcastChannel('auth_sync_channel');
+
+    const handleMessage = (event: MessageEvent) => {
       const { type, payload } = event.data;
 
       if (type === 'REQUEST_SESSION') {
         const myToken = sessionStorage.getItem('jwt_token');
         const myUser = sessionStorage.getItem('usuarioActual');
-        if (myToken && myUser) {
-          authChannel.postMessage({
+        if (myToken && myUser && authChannelRef.current) {
+          authChannelRef.current.postMessage({
             type: 'SHARE_SESSION',
             payload: { token: myToken, user: JSON.parse(myUser) }
           });
         }
       }
 
-      if (type === 'SHARE_SESSION' && !usuarioActual) {
-        console.log("Sincronizando sesión desde otra pestaña...");
-        guardarSesionLocal(payload.user, payload.token);
-        setLoadingAuth(false);
+      if (type === 'SHARE_SESSION') {
+        if (!sessionStorage.getItem('jwt_token')) {
+            console.log("Sincronizando sesión...");
+            guardarSesionLocal(payload.user, payload.token);
+            setLoadingAuth(false);
+        }
       }
 
       if (type === 'LOGOUT_SYNC') {
-        limpiarSesionLocal();
-        navigate('/ingreso');
+        if (sessionStorage.getItem('jwt_token')) {
+            limpiarSesionLocal();
+            navigate('/ingreso');
+        }
       }
 
       if (type === 'LOGIN_SYNC') {
         guardarSesionLocal(payload.user, payload.token);
-        if (location.pathname === '/ingreso' || location.pathname === '/') {
+        if (window.location.pathname === '/ingreso' || window.location.pathname === '/') {
              navigate(payload.user.esAdmin ? '/admin' : '/perfil');
         }
       }
     };
 
+    authChannelRef.current.onmessage = handleMessage;
+
+    if (!sessionStorage.getItem('jwt_token')) {
+        authChannelRef.current.postMessage({ type: 'REQUEST_SESSION' });
+    }
+
     return () => {
-      authChannel.close();
+      if (authChannelRef.current) {
+        authChannelRef.current.close();
+      }
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); 
+  }, [guardarSesionLocal, limpiarSesionLocal, navigate]);
+
 
   const recargarUsuario = async () => {
     if (!usuarioActual?.id) return;
@@ -130,7 +183,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         guardarSesionLocal(usuarioFresco, token);
     } catch (error) {
         console.error("Error al recargar usuario:", error);
-        logout(); 
     }
   };
 
@@ -141,10 +193,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       
       guardarSesionLocal(usuario, token);
       
-      authChannel.postMessage({
-        type: 'LOGIN_SYNC',
-        payload: { user: usuario, token }
-      });
+      if (authChannelRef.current) {
+          authChannelRef.current.postMessage({
+            type: 'LOGIN_SYNC',
+            payload: { user: usuario, token }
+          });
+      }
       
       showNotification(`¡Bienvenido, ${usuario.nombre}!`, 'success');
       
@@ -169,16 +223,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
         showNotification('Error al registrar.', 'error');
     }
-  };
-
-  const logout = () => {
-    authService.logout(); 
-    limpiarSesionLocal();
-    
-    authChannel.postMessage({ type: 'LOGOUT_SYNC' });
-
-    showNotification('Sesión cerrada.', 'info');
-    navigate('/');
   };
 
   const updateUser = async (usuarioActualizado: Usuario) => {
